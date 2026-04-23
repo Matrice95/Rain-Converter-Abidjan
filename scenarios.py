@@ -37,18 +37,18 @@ class ConvertisseurPluvioAbidjan:
         # Scénarios hydrologiques spécifiques au district d'Abidjan
         # Basés sur les études de gestion des inondations urbaines
         self.scenarios_hydrologiques = {
-            30: "Seuil d'alerte précoce",
-            50: "Risque d'inondation modéré", 
-            80: "Alerte inondation",
-            120: "Alerte rouge - évacuation zones sensibles"
+            15: "Seuil d'alerte précoce",
+            30: "Risque d'inondation modéré",
+            60: "Alerte inondation",
+            90: "Alerte rouge - évacuation zones sensibles"
         }
         
         # Zones à risque spécifiques d'Abidjan par scénario
         self.zones_inondables = {
-            30: ["Quelques points bas - surveillance"],
-            50: ["Adjamé centre", "Abobo quartiers précaires", "Yopougon zones basses"],
-            80: ["Cocody Riviera", "Marcory Zone 4", "Treichville", "Koumassi", "Port-Bouët"],
-            120: ["Tout le district", "Évacuation Plateau", "Fermeture autoroute du Nord"]
+            15: ["Quelques points bas - surveillance"],
+            30: ["Adjamé centre", "Abobo quartiers précaires", "Yopougon zones basses"],
+            60: ["Cocody Riviera", "Marcory Zone 4", "Treichville", "Koumassi", "Port-Bouët"],
+            90: ["Tout le district", "Évacuation Plateau", "Fermeture autoroute du Nord"]
         }
         
         # Facteurs de conversion empiriques pour zone tropicale côtière Abidjan
@@ -159,24 +159,26 @@ class ConvertisseurPluvioAbidjan:
     
     def _get_niveau_alerte(self, seuil):
         """Détermine le niveau d'alerte selon les protocoles SODEXAM"""
-        if seuil <= 30:
+        if seuil <= 15:
             return "VIGILANCE VERTE"
-        elif seuil <= 50:
+        elif seuil <= 30:
             return "VIGILANCE JAUNE"
-        elif seuil <= 80:
+        elif seuil <= 60:
             return "VIGILANCE ORANGE"
-        else:
+        elif seuil <= 90:
             return "VIGILANCE ROUGE"
+        else:
+            return "CRITIQUE"
     
     def _get_recommandations(self, seuil):
         """Recommandations opérationnelles par niveau"""
         recommandations = {
-            30: ["Surveillance renforcée", "Prépositionnement équipes"],
-            50: ["Dégagement voies d'eau", "Alerte populations zones sensibles"],
-            80: ["Évacuation zones à risque", "Fermeture axes inondables", 
+            15: ["Surveillance renforcée", "Prépositionnement équipes"],
+            30: ["Dégagement voies d'eau", "Alerte populations zones sensibles"],
+            60: ["Évacuation zones à risque", "Fermeture axes inondables",
                  "Mobilisation pompiers"],
-            120: ["Évacuation immédiate", "Fermeture écoles/bureaux", 
-                  "Interdiction circulation", "Centres d'hébergement"]
+            90: ["Évacuation immédiate", "Fermeture écoles/bureaux",
+                 "Interdiction circulation", "Centres d'hébergement"]
         }
         return recommandations.get(seuil, ["Mesures d'urgence exceptionnelles"])
     
@@ -377,7 +379,9 @@ class ProcesseurGrib2:
     """
 
     # Variables de précipitation reconnues dans l'ordre de priorité
-    PRECIP_SHORT_NAMES = ['tp', 'acpcp', 'prate', 'APCP', 'NCPCP']
+    # Priorité décroissante : cumuls cumulés d'abord, taux instantanés en dernier
+    PRECIP_SHORT_NAMES = ['tp', 'acpcp', 'APCP', 'NCPCP', 'prate', 'cpr']
+    PRECIP_PRIORITY    = {'tp': 0, 'acpcp': 1, 'APCP': 2, 'NCPCP': 3, 'prate': 4, 'cpr': 5}
 
     def __init__(self, periode_retour: int = 10):
         self.periode_retour = periode_retour
@@ -401,6 +405,9 @@ class ProcesseurGrib2:
 
         lats_found, lons_found, vals_found, shortname_found, units_found = None, None, None, None, None
 
+        # Collecter TOUS les champs précipitation du fichier, puis choisir le meilleur
+        candidates = []  # list of (priority, max_val, shortname, units, lats, lons, vals)
+
         with open(filepath, 'rb') as f:
             while True:
                 msg = eccodes.codes_grib_new_from_file(f)
@@ -413,26 +420,33 @@ class ProcesseurGrib2:
                         lats_arr = eccodes.codes_get_array(msg, 'latitudes')
                         lons_arr = eccodes.codes_get_array(msg, 'longitudes')
                         vals_arr = eccodes.codes_get_values(msg)
-                        shortname_found = sname
                         try:
-                            units_found = eccodes.codes_get(msg, 'units', ktype=str)
+                            units = eccodes.codes_get(msg, 'units', ktype=str)
                         except Exception:
-                            units_found = ''
-                        lats_found = lats_arr.copy()
-                        lons_found = lons_arr.copy()
-                        vals_found = vals_arr.copy()
+                            units = ''
+                        priority = self.PRECIP_PRIORITY.get(sname, 99)
+                        max_val  = float(np.max(vals_arr))
+                        candidates.append((priority, -max_val, sname, units,
+                                           lats_arr.copy(), lons_arr.copy(), vals_arr.copy()))
                         eccodes.codes_release(msg)
                         released = True
-                        break
                 finally:
                     if not released:
                         eccodes.codes_release(msg)
 
-        if vals_found is None:
+        if not candidates:
             raise ValueError(
                 f"Aucune variable de précipitation trouvée dans le fichier GRIB2. "
                 f"Variables cherchées : {self.PRECIP_SHORT_NAMES}"
             )
+
+        # 1) Préférer les variables non nulles — parmi elles prendre la plus haute priorité
+        non_zero = [c for c in candidates if -c[1] > 0]
+        pool = non_zero if non_zero else candidates
+        pool.sort(key=lambda c: (c[0], c[1]))  # priorité asc, puis max_val desc (-max_val asc)
+        best = pool[0]
+        shortname_found, units_found = best[2], best[3]
+        lats_found, lons_found, vals_found = best[4], best[5], best[6]
 
         # Conversion mètres → millimètres si l'unité est explicitement 'm'
         # GFS tp → kg m**-2 (= mm) ; ECMWF ERA5 tp → m

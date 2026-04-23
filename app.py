@@ -206,7 +206,7 @@ HTML_TEMPLATE = r"""
 
         /* ── MAP SECTION ── */
         .map-wrapper { display: grid; grid-template-rows: auto 1fr; overflow: hidden; }
-        .map-header {
+        .map-header { 
             padding: 10px 28px;
             background: var(--surface);
             border-bottom: 1px solid var(--border);
@@ -217,6 +217,21 @@ HTML_TEMPLATE = r"""
             color: var(--muted);
         }
         .map-header strong { color: var(--text); font-size: 0.85rem; }
+        .map-controls { display: flex; align-items: center; gap: 10px; }
+        .toggle-btn {
+            display: flex; align-items: center; gap: 6px;
+            padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border);
+            background: var(--surface2); color: var(--text); font-size: 0.75rem;
+            cursor: pointer; transition: background 0.15s, border-color 0.15s;
+            user-select: none;
+        }
+        .toggle-btn:hover { background: var(--border); }
+        .toggle-btn.active { border-color: #4f8ef7; color: #4f8ef7; }
+        .toggle-btn .dot {
+            width: 9px; height: 9px; border-radius: 50%;
+            background: #ffffff44; flex-shrink: 0; transition: background 0.15s;
+        }
+        .toggle-btn.active .dot { background: #4f8ef7; }
         #map { width: 100%; height: 100%; }
 
         /* ── DETAILS PANEL ── */
@@ -323,7 +338,7 @@ HTML_TEMPLATE = r"""
         /* ── HEATMAP LEGEND ── */
         .heatmap-legend {
             display: flex;
-            gap: 8px;
+            gap: 16px;
             flex-wrap: wrap;
             padding: 10px 28px;
             background: var(--surface);
@@ -332,11 +347,25 @@ HTML_TEMPLATE = r"""
             align-items: center;
         }
         .legend-label { color: var(--muted); font-weight: 600; margin-right: 4px; }
-        .legend-item {
-            display: flex; align-items: center; gap: 5px;
+        .legend-gradient-bar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex: 1;
+            min-width: 220px;
         }
-        .legend-dot {
-            width: 12px; height: 12px; border-radius: 50%;
+        .legend-gradient-bar .grad-bar {
+            flex: 1;
+            height: 14px;
+            border-radius: 7px;
+            background: linear-gradient(to right, #00c58e, #f5c518, #ff8c42, #e84545, #b500ff);
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+        .legend-tick { color: var(--muted); font-size: 0.68rem; white-space: nowrap; }
+        .legend-point-marker {
+            display: inline-block; width: 10px; height: 10px;
+            background: #e00; transform: rotate(45deg);
+            margin-right: 5px; vertical-align: middle; flex-shrink: 0;
         }
 
         /* ── COMMUNE LABELS ── */
@@ -476,12 +505,18 @@ HTML_TEMPLATE = r"""
 
         <!-- Légende heatmap grille (masquée par défaut) -->
         <div id="heatmapLegend" class="heatmap-legend" style="display:none;">
-            <span class="legend-label">Niveau d'alerte :</span>
-            <div class="legend-item"><div class="legend-dot" style="background:#00c58e"></div><span style="color:#00c58e">Vigilance verte (≤30 mm/h)</span></div>
-            <div class="legend-item"><div class="legend-dot" style="background:#f5c518"></div><span style="color:#f5c518">Vigilance jaune (≤50 mm/h)</span></div>
-            <div class="legend-item"><div class="legend-dot" style="background:#ff8c42"></div><span style="color:#ff8c42">Vigilance orange (≤80 mm/h)</span></div>
-            <div class="legend-item"><div class="legend-dot" style="background:#e84545"></div><span style="color:#e84545">Vigilance rouge (≤120 mm/h)</span></div>
-            <div class="legend-item"><div class="legend-dot" style="background:#b500ff"></div><span style="color:#b500ff">Critique (&gt;120 mm/h)</span></div>
+            <span class="legend-label">Intensité (mm/h) :</span>
+            <div class="legend-gradient-bar">
+                <span class="legend-tick" style="color:#00c58e">0</span>
+                <div class="grad-bar"></div>
+                <span class="legend-tick" style="color:#f5c518">15</span>
+                <span class="legend-tick" style="color:#ff8c42">30</span>
+                <span class="legend-tick" style="color:#e84545">60</span>
+                <span class="legend-tick" style="color:#b500ff">90+</span>
+            </div>
+            <span style="font-size:0.68rem;color:var(--muted);">
+                Gradient : vert (&lt;15) → jaune (15-30) → orange (30-60) → rouge (60-90) → violet (&gt;90 mm/h)
+            </span>
         </div>
 
         <!-- Placeholder initial -->
@@ -494,7 +529,12 @@ HTML_TEMPLATE = r"""
         <div id="mapWrapper" class="map-wrapper" style="display:none;">
             <div class="map-header">
                 <strong>Carte des zones à risque – Côte d'Ivoire / District d'Abidjan</strong>
-                <span id="mapSubtitle">—</span>
+                <div class="map-controls">
+                    <span id="mapSubtitle">—</span>
+                    <button class="toggle-btn active" id="btnCommunes" onclick="toggleCommunes()">
+                        <span class="dot"></span> Communes
+                    </button>
+                </div>
             </div>
             <div id="map"></div>
         </div>
@@ -507,10 +547,12 @@ HTML_TEMPLATE = r"""
 // ── MAP INIT ──
 let map = null;
 let layerGroup = null;
+let interpolLayer = null;   // ImageOverlay IDW
 let currentMode = 'point';  // 'point' or 'grid'
 let communesLayer = null;
 let communeLevels = {};     // { commune_name: niveau_alerte }
 let communeStatsMap = {};   // { commune_name: full stats object }
+let lastGribPoints = [];    // Points de la dernière grille GRIB chargée
 
 function communeStyle(feature) {
     const nom = feature.properties.name;
@@ -589,16 +631,60 @@ function updateCommunesStyle(communesStats, uniformNiveau) {
     }
 }
 
+let labelsLayer = null; // Tuiles labels uniquement, toujours au-dessus
+
 function initMap() {
     if (map) return;
     map = L.map('map', { zoomControl: true, attributionControl: true });
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    // Fond sans labels (comme Windy) — les labels seront re-rendus PAR-DESSUS l'overlay
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png', {
         attribution: '© OpenStreetMap contributors © CARTO',
-        maxZoom: 19
+        maxZoom: 19,
+        pane: 'tilePane'
     }).addTo(map);
     map.setView([7.539989, -5.547080], 6.5); // Côte d'Ivoire
     layerGroup = L.layerGroup().addTo(map);
     initCommunes();
+    // Couche labels uniquement — z-index élevé, toujours au-dessus de l'overlay
+    labelsLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_only_labels/{z}/{x}/{y}{r}.png', {
+        maxZoom: 19,
+        pane: 'overlayPane',
+        zIndex: 650
+    }).addTo(map);
+
+    // Clic sur la carte en mode GRIB → affiche les valeurs du point de grille le plus proche
+    map.on('click', function(e) {
+        if (currentMode !== 'grid' || lastGribPoints.length === 0) return;
+        const clickLat = e.latlng.lat, clickLon = e.latlng.lng;
+        // Trouver le point de grille exact par distance minimale
+        let best = null, bestDist = Infinity;
+        for (const p of lastGribPoints) {
+            const d = (clickLat - p.lat) ** 2 + (clickLon - p.lon) ** 2;
+            if (d < bestDist) { bestDist = d; best = p; }
+        }
+        if (!best) return;
+        // Ne pas afficher si le clic est trop loin de la grille (> 1°)
+        if (Math.sqrt(bestDist) > 1.0) return;
+        // Dériver le niveau depuis l'intensité affichée (cohérent avec la couleur vue)
+        const niveau = intensiteToNiveau(best.intensite_max_1h);
+        const col = niveauColor(niveau);
+        const pixelColor = intensiteToColor(best.intensite_max_1h);
+        const content = `
+            <div style="font-family:Inter,sans-serif;min-width:200px">
+                <div style="font-weight:700;margin-bottom:6px;font-size:0.85rem;color:#e2e8f0">Point de grille</div>
+                <div style="font-size:0.75rem;color:#999;margin-bottom:6px">${best.lat.toFixed(4)}°N, ${best.lon.toFixed(4)}°E</div>
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+                    <span style="display:inline-block;width:14px;height:14px;border-radius:3px;background:${pixelColor};flex-shrink:0"></span>
+                    <span style="color:${col};font-weight:600;font-size:0.88rem">${niveau}</span>
+                </div>
+                <div style="font-size:0.78rem;color:#999">Intensité max 1h : <b style="color:#e2e8f0">${best.intensite_max_1h} mm/h</b></div>
+                <div style="font-size:0.78rem;color:#999">Cumul : <b style="color:#e2e8f0">${best.cumul_mm} mm</b></div>
+            </div>`;
+        L.popup({ maxWidth: 240 })
+         .setLatLng(e.latlng)
+         .setContent(content)
+         .openOn(map);
+    });
 }
 
 // ── TAB SWITCH ──
@@ -671,6 +757,21 @@ const ZONES_NATIONALES = {
 
 function clearZones() {
     if (layerGroup) layerGroup.clearLayers();
+    if (interpolLayer) { try { map.removeLayer(interpolLayer); } catch(e) {} interpolLayer = null; }
+}
+
+let communesVisible = true;
+function toggleCommunes() {
+    if (!communesLayer) return;
+    communesVisible = !communesVisible;
+    const btn = document.getElementById('btnCommunes');
+    if (communesVisible) {
+        map.addLayer(communesLayer);
+        btn.classList.add('active');
+    } else {
+        map.removeLayer(communesLayer);
+        btn.classList.remove('active');
+    }
 }
 
 function drawZones(zoneNames, niveau) {
@@ -790,58 +891,151 @@ function lerpColor(a, b, t) {
 
 // Color scale based on intensity (mm/h)
 function intensiteToColor(i) {
-    if (i <= 30)  return lerpColor('#00c58e','#f5c518', Math.max(0, i)/30);
-    if (i <= 50)  return lerpColor('#f5c518','#ff8c42', (i-30)/20);
-    if (i <= 80)  return lerpColor('#ff8c42','#e84545', (i-50)/30);
-    if (i <= 120) return lerpColor('#e84545','#b500ff', (i-80)/40);
+    if (i <= 15)  return lerpColor('#00c58e','#f5c518', Math.max(0, i)/15);
+    if (i <= 30)  return lerpColor('#f5c518','#ff8c42', (i-15)/15);
+    if (i <= 60)  return lerpColor('#ff8c42','#e84545', (i-30)/30);
+    if (i <= 90)  return lerpColor('#e84545','#b500ff', (i-60)/30);
     return '#b500ff';
+}
+
+// Niveau d'alerte dérivé de l'intensité — cohérent avec les couleurs affichées
+function intensiteToNiveau(i) {
+    if (i < 15)  return 'VIGILANCE VERTE';
+    if (i < 30)  return 'VIGILANCE JAUNE';
+    if (i < 60)  return 'VIGILANCE ORANGE';
+    if (i < 90)  return 'VIGILANCE ROUGE';
+    return 'CRITIQUE';
+}
+
+// ── IDW interpolation on a canvas → ImageOverlay ──
+function idwInterpolate(points, bounds, W, H, power) {
+    // bounds: [[latMin,lonMin],[latMax,lonMax]]
+    const latMin = bounds[0][0], latMax = bounds[1][0];
+    const lonMin = bounds[0][1], lonMax = bounds[1][1];
+    const canvas = document.createElement('canvas');
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    const imgData = ctx.createImageData(W, H);
+    const d = imgData.data;
+
+    for (let row = 0; row < H; row++) {
+        const lat = latMax - (row / H) * (latMax - latMin); // top→bottom
+        for (let col = 0; col < W; col++) {
+            const lon = lonMin + (col / W) * (lonMax - lonMin);
+            let wSum = 0, vSum = 0;
+            for (const p of points) {
+                const dLat = lat - p.lat, dLon = lon - p.lon;
+                const dist2 = dLat*dLat + dLon*dLon;
+                if (dist2 < 1e-10) { vSum = p.intensite_max_1h * 1e10; wSum = 1e10; break; }
+                const w = 1 / Math.pow(dist2, power / 2);
+                wSum += w; vSum += w * p.intensite_max_1h;
+            }
+            const val = vSum / wSum;
+            const idx = (row * W + col) * 4;
+            if (val < 0.5) { d[idx+3] = 0; continue; } // transparent si pas de pluie
+            const [r, g, b] = hexToRgb(intensiteToColor(val));
+            d[idx]   = r; d[idx+1] = g; d[idx+2] = b; d[idx+3] = 245; // alpha
+        }
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return canvas.toDataURL();
+}
+
+function hexToRgb(hex) {
+    const v = parseInt(hex.slice(1), 16);
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
 }
 
 function drawHeatmapGrid(points) {
     clearZones();
     if (!points || points.length === 0) return;
+    lastGribPoints = points; // Mémoriser pour les clics
 
-    // Auto-detect grid spacing from unique lat/lon values
-    const uniqLats = [...new Set(points.map(p => p.lat))].sort((a, b) => a - b);
-    const uniqLons = [...new Set(points.map(p => p.lon))].sort((a, b) => a - b);
+    // ── 1. Bounds exactes des données (pas de marge artificielle) ──
+    const lats = points.map(p => p.lat), lons = points.map(p => p.lon);
+    const latMin = Math.min(...lats), latMax = Math.max(...lats);
+    const lonMin = Math.min(...lons), lonMax = Math.max(...lons);
 
-    let dLat = 0.25, dLon = 0.25; // default GFS 0.25°
-    if (uniqLats.length > 1) {
-        const diffs = uniqLats.slice(1).map((v, i) => v - uniqLats[i]);
-        dLat = Math.min(...diffs);
+    // Demi-pas de grille pour couvrir exactement les cellules bord à bord
+    const uniqLats = [...new Set(lats)].sort((a,b)=>a-b);
+    const uniqLons = [...new Set(lons)].sort((a,b)=>a-b);
+    const dLat = uniqLats.length > 1 ? uniqLats[1] - uniqLats[0] : 0.01;
+    const dLon = uniqLons.length > 1 ? uniqLons[1] - uniqLons[0] : 0.01;
+    const imgBounds = [
+        [latMin - dLat/2, lonMin - dLon/2],
+        [latMax + dLat/2, lonMax + dLon/2]
+    ];
+
+    // ── 2. Résolution canvas adaptée à la densité de points ──
+    // Pour WRF ~1 km : 141×102 pts → canvas 600×450 suffit (pas besoin d'IDW lourd)
+    // On choisit une résolution proportionnelle à la grille
+    const W = Math.min(800, uniqLons.length * 4);
+    const H = Math.min(600, uniqLats.length * 4);
+
+    // ── 3. Rendu direct sans IDW si la grille est dense (< 0.05° de résolution) ──
+    //       Sinon IDW classique
+    let dataUrl;
+    if (dLat < 0.05 && dLon < 0.05) {
+        // Grille régulière dense → rendu direct pixel par pixel via nearest-neighbor
+        dataUrl = renderGridDirect(points, imgBounds, W, H, uniqLats, uniqLons, dLat, dLon);
+    } else {
+        dataUrl = idwInterpolate(points, imgBounds, W, H, 2);
     }
-    if (uniqLons.length > 1) {
-        const diffs = uniqLons.slice(1).map((v, i) => v - uniqLons[i]);
-        dLon = Math.min(...diffs);
+
+    if (interpolLayer) { try { map.removeLayer(interpolLayer); } catch(e) {} }
+    interpolLayer = L.imageOverlay(dataUrl, imgBounds, {
+        opacity: 0.90,
+        interactive: false,
+        zIndex: 400  // sous les labels (650) mais au-dessus du fond
+    }).addTo(map);
+    // Remonter la couche labels par-dessus l'overlay
+    if (labelsLayer) labelsLayer.bringToFront();
+    if (communesLayer) communesLayer.bringToFront();
+
+    // ── 4. Zoom sur les données ──
+    map.fitBounds(imgBounds);
+}
+
+// Rendu direct pour grille régulière dense (nearest-neighbor, beaucoup plus rapide que IDW)
+function renderGridDirect(points, bounds, W, H, uniqLats, uniqLons, dLat, dLon) {
+    const latMin = bounds[0][0], latMax = bounds[1][0];
+    const lonMin = bounds[0][1], lonMax = bounds[1][1];
+    const nLat = uniqLats.length, nLon = uniqLons.length;
+
+    // Tableau 2D d'intensités indexé [iLat][iLon]
+    // uniqLats est trié croissant, row 0 = latMax (haut de l'image)
+    const grid = new Float32Array(nLat * nLon); // initialisé à 0
+    for (const p of points) {
+        const iLat = uniqLats.findIndex(v => Math.abs(v - p.lat) < dLat * 0.5);
+        const iLon = uniqLons.findIndex(v => Math.abs(v - p.lon) < dLon * 0.5);
+        if (iLat >= 0 && iLon >= 0) grid[(nLat - 1 - iLat) * nLon + iLon] = p.intensite_max_1h;
     }
-    const hLat = dLat / 2;
-    const hLon = dLon / 2;
 
-    points.forEach(p => {
-        const col = intensiteToColor(p.intensite_max_1h);
-        // Rectangle couvrant exactement la cellule de grille (sans trou)
-        const bounds = [
-            [p.lat - hLat, p.lon - hLon],
-            [p.lat + hLat, p.lon + hLon]
-        ];
-        const rect = L.rectangle(bounds, {
-            fillColor: col,
-            fillOpacity: 0.78,
-            stroke: false
-        }).addTo(layerGroup);
+    const canvas = document.createElement('canvas');
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    const imgData = ctx.createImageData(W, H);
+    const d = imgData.data;
 
-        rect.bindTooltip(
-            `<b>${p.niveau_alerte}</b><br/>` +
-            `Intensité : <b>${p.intensite_max_1h} mm/h</b><br/>` +
-            `Cumul : ${p.cumul_mm} mm<br/>` +
-            `(${p.lat.toFixed(2)}°N, ${p.lon.toFixed(2)}°E)`,
-            { className: 'leaflet-tooltip-dark', sticky: true }
-        );
-    });
-
-    // Zoom sur les données + petite marge
-    const latlngs = points.map(p => [p.lat, p.lon]);
-    map.fitBounds(L.latLngBounds(latlngs).pad(0.4));
+    for (let row = 0; row < H; row++) {
+        const iLat = Math.min(nLat - 1, Math.floor(row / H * nLat));
+        for (let col = 0; col < W; col++) {
+            const iLon = Math.min(nLon - 1, Math.floor(col / W * nLon));
+            const val = grid[iLat * nLon + iLon];
+            const idx = (row * W + col) * 4;
+            if (val < 0.5) { d[idx+3] = 0; continue; } // transparent si pas de pluie
+            const [r, g, b_] = hexToRgb(intensiteToColor(val));
+            d[idx] = r; d[idx+1] = g; d[idx+2] = b_; d[idx+3] = 245;
+        }
+    }
+    ctx.putImageData(imgData, 0, 0);
+    // Flou gaussien pour lisser les blocs et fondre avec la carte
+    const blurCanvas = document.createElement('canvas');
+    blurCanvas.width = W; blurCanvas.height = H;
+    const bCtx = blurCanvas.getContext('2d');
+    bCtx.filter = 'blur(2px)';
+    bCtx.drawImage(canvas, 0, 0);
+    return blurCanvas.toDataURL();
 }
 
 // ── RUN GRIB ──
