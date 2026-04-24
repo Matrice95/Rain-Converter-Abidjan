@@ -431,6 +431,7 @@ HTML_TEMPLATE = r"""
                         <option value="6" selected>6 heures</option>
                         <option value="9">9 heures</option>
                         <option value="12">12 heures</option>
+                        <option value="24">24 heures</option>
                     </select>
                 </div>
                 <div class="form-group">
@@ -464,8 +465,9 @@ HTML_TEMPLATE = r"""
                         <option value="6" selected>6 heures</option>
                         <option value="9">9 heures</option>
                         <option value="12">12 heures</option>
+                        <option value="24">24 heures</option>
                     </select>
-                    <small>Durée de cumul que représente le champ de précipitation</small>
+                    <div id="dureeHint" style="font-size:0.72rem;color:#a0a8c0;margin-top:4px;">Charger un fichier pour auto-détecter</div>
                 </div>
                 <div class="form-group">
                     <label>Période de retour de référence (ans)</label>
@@ -716,6 +718,28 @@ function onFileChosen(input) {
     if (input.files && input.files[0]) {
         el.textContent = '✅ ' + input.files[0].name;
         el.style.display = 'block';
+
+        // Auto-détection de la durée de cumul depuis le fichier GRIB
+        const hint = document.getElementById('dureeHint');
+        if (hint) hint.textContent = '⏳ Détection en cours…';
+        const fd = new FormData();
+        fd.append('file', input.files[0]);
+        fetch('/api/grib/inspect', { method: 'POST', body: fd })
+            .then(r => r.json())
+            .then(data => {
+                if (data.duree) {
+                    document.getElementById('dureeGrid').value = String(data.duree);
+                    const stepsLabel = data.steps && data.steps.length > 1
+                        ? ` (échéances présentes : ${data.steps.join(', ')}h)`
+                        : '';
+                    if (hint) hint.textContent = `✅ Durée auto-détectée : ${data.duree}h${stepsLabel}`;
+                } else {
+                    if (hint) hint.textContent = 'ℹ️ Durée non détectée – sélectionner manuellement';
+                }
+            })
+            .catch(() => {
+                if (hint) hint.textContent = 'ℹ️ Détection impossible – sélectionner manuellement';
+            });
     }
 }
 
@@ -1277,8 +1301,8 @@ def grib_upload():
     except (ValueError, TypeError) as e:
         return jsonify({'error': f'Paramètres invalides : {e}'}), 400
 
-    if duree not in [3, 6, 9, 12]:
-        return jsonify({'error': 'Durée doit être 3, 6, 9 ou 12 heures'}), 422
+    if duree not in [3, 6, 9, 12, 24]:
+        return jsonify({'error': 'Durée doit être 3, 6, 9, 12 ou 24 heures'}), 422
 
     # Sauvegarde temporaire sécurisée
     suffix = '.grib2'
@@ -1302,6 +1326,73 @@ def grib_upload():
         return jsonify({'error': str(e)}), 422
     except Exception as e:
         return jsonify({'error': f'Erreur traitement GRIB2 : {str(e)}'}), 500
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+@app.route('/api/grib/inspect', methods=['POST'])
+def grib_inspect():
+    """
+    Scanne un fichier GRIB2 pour détecter automatiquement la durée de cumul
+    (stepRange du/des champ(s) précipitation).
+    Retourne {'duree': int, 'steps': [list]} sans faire le calcul complet.
+    """
+    if 'file' not in request.files:
+        return jsonify({'error': 'Aucun fichier fourni'}), 400
+    f = request.files['file']
+    if not f.filename:
+        return jsonify({'error': 'Nom de fichier vide'}), 400
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix='.grib2') as tmp:
+        f.save(tmp.name)
+        tmp_path = tmp.name
+
+    try:
+        import eccodes
+        steps = []
+        with open(tmp_path, 'rb') as fh:
+            while True:
+                msg = eccodes.codes_grib_new_from_file(fh)
+                if msg is None:
+                    break
+                released = False
+                try:
+                    sname = eccodes.codes_get(msg, 'shortName', ktype=str)
+                    if sname in ProcesseurGrib2.PRECIP_SHORT_NAMES:
+                        step_raw = eccodes.codes_get(msg, 'stepRange', ktype=str)
+                        h = ProcesseurGrib2._parse_step_hours(step_raw)
+                        if h > 0:
+                            steps.append(h)
+                    eccodes.codes_release(msg)
+                    released = True
+                except Exception:
+                    pass
+                finally:
+                    if not released:
+                        try:
+                            eccodes.codes_release(msg)
+                        except Exception:
+                            pass
+
+        if not steps:
+            return jsonify({'duree': None, 'steps': [], 'message': 'Durée non détectable'})
+
+        unique_steps = sorted(set(steps))
+        supportees = [3, 6, 9, 12, 24]
+        # Prendre la plus grande durée supportée présente dans le fichier
+        candidats = [s for s in unique_steps if s in supportees]
+        if candidats:
+            duree_auto = max(candidats)
+        else:
+            # Approcher la plus proche parmi les durées supportées
+            duree_auto = min(supportees, key=lambda x: abs(x - max(unique_steps)))
+
+        return jsonify({'duree': duree_auto, 'steps': unique_steps})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
     finally:
         try:
             os.unlink(tmp_path)

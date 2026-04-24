@@ -54,10 +54,11 @@ class ConvertisseurPluvioAbidjan:
         # Facteurs de conversion empiriques pour zone tropicale côtière Abidjan
         # Basés sur l'analyse des données historiques SODEXAM
         self.facteurs_conversion = {
-            3: {'empirique': 1.85, 'poids_montana': 0.75},   # 3h vers 1h
-            6: {'empirique': 2.25, 'poids_montana': 0.60},   # 6h vers 1h  
-            9: {'empirique': 2.60, 'poids_montana': 0.45},   # 9h vers 1h
-            12: {'empirique': 2.85, 'poids_montana': 0.30}   # 12h vers 1h
+            3:  {'empirique': 1.85, 'poids_montana': 0.75},   # 3h vers 1h
+            6:  {'empirique': 2.25, 'poids_montana': 0.60},   # 6h vers 1h  
+            9:  {'empirique': 2.60, 'poids_montana': 0.45},   # 9h vers 1h
+            12: {'empirique': 2.85, 'poids_montana': 0.30},   # 12h vers 1h
+            24: {'empirique': 3.50, 'poids_montana': 0.15},   # 24h vers 1h (empirique tropical côtier)
         }
         
         # Coefficients de correction pour zone urbaine dense d'Abidjan
@@ -208,8 +209,8 @@ class ConvertisseurPluvioAbidjan:
         """
         if cumul_pluie < 0:
             raise ValueError("Le cumul de pluie ne peut pas être négatif")
-        if duree_heures not in [3, 6, 9, 12]:
-            raise ValueError("Durée doit être 3, 6, 9 ou 12 heures")
+        if duree_heures not in [3, 6, 9, 12, 24]:
+            raise ValueError("Durée doit être 3, 6, 9, 12 ou 24 heures")
         if periode_retour < 1:
             raise ValueError("Période de retour doit être ≥ 1 an")
         
@@ -243,7 +244,7 @@ class ConvertisseurPluvioAbidjan:
                 'station_reference': 'Abidjan Port-Bouët',
                 'source_donnees': 'IRD/SODEXAM (1961-2014)',
                 'coefficients_montana': 'Dongo et al. (2007)',
-                'loi_ajustement': 'Gumbel (Kouassi et al. 2018)',
+                'loi_ajustement': 'Gumbel (Kouassi et al. 2018)' + (' / Facteur 24h empirique' if duree_heures == 24 else ''),
                 'timestamp': datetime.now().isoformat()
             }
         }
@@ -273,8 +274,8 @@ def main():
     )
     parser.add_argument('cumul', type=float, 
                        help='Cumul de pluie en mm')
-    parser.add_argument('duree', type=int, choices=[3, 6, 9, 12],
-                       help='Durée en heures (3, 6, 9 ou 12)')
+    parser.add_argument('duree', type=int, choices=[3, 6, 9, 12, 24],
+                       help='Durée en heures (3, 6, 9, 12 ou 24)')
     parser.add_argument('periode_retour', type=int,
                        help='Période de retour en années')
     parser.add_argument('--format', choices=['texte', 'json'], default='texte',
@@ -397,16 +398,21 @@ class ProcesseurGrib2:
         et retourne un dict avec les grilles lat, lon, valeurs (mm).
         La variable GRIB 'tp' est en mètres → on convertit en mm.
         'acpcp' est généralement déjà en kg/m² == mm.
+        Si duree_heures est fourni et que le fichier contient plusieurs échéances,
+        on sélectionne automatiquement le champ dont stepRange correspond.
         """
         try:
             import eccodes
         except ImportError:
             raise RuntimeError("Le module 'eccodes' n'est pas installé (pip install eccodes cfgrib)")
 
+        DUREES_SUPPORTEES = [3, 6, 9, 12, 24]
+
         lats_found, lons_found, vals_found, shortname_found, units_found = None, None, None, None, None
 
         # Collecter TOUS les champs précipitation du fichier, puis choisir le meilleur
-        candidates = []  # list of (priority, max_val, shortname, units, lats, lons, vals)
+        # On conserve aussi le stepRange pour détection automatique de durée
+        candidates = []  # list of (priority, max_val, shortname, units, lats, lons, vals, step_h)
 
         with open(filepath, 'rb') as f:
             while True:
@@ -424,10 +430,16 @@ class ProcesseurGrib2:
                             units = eccodes.codes_get(msg, 'units', ktype=str)
                         except Exception:
                             units = ''
+                        # Détecter la durée depuis stepRange (ex: '0-24', '12', '0-6')
+                        try:
+                            step_raw = eccodes.codes_get(msg, 'stepRange', ktype=str)
+                            step_h = self._parse_step_hours(step_raw)
+                        except Exception:
+                            step_h = None
                         priority = self.PRECIP_PRIORITY.get(sname, 99)
                         max_val  = float(np.max(vals_arr))
                         candidates.append((priority, -max_val, sname, units,
-                                           lats_arr.copy(), lons_arr.copy(), vals_arr.copy()))
+                                           lats_arr.copy(), lons_arr.copy(), vals_arr.copy(), step_h))
                         eccodes.codes_release(msg)
                         released = True
                 finally:
@@ -440,13 +452,31 @@ class ProcesseurGrib2:
                 f"Variables cherchées : {self.PRECIP_SHORT_NAMES}"
             )
 
-        # 1) Préférer les variables non nulles — parmi elles prendre la plus haute priorité
-        non_zero = [c for c in candidates if -c[1] > 0]
-        pool = non_zero if non_zero else candidates
-        pool.sort(key=lambda c: (c[0], c[1]))  # priorité asc, puis max_val desc (-max_val asc)
+        # --- Sélection du meilleur champ ---
+        # Priorité 1 : champ dont step_h == duree_heures (correspondance exacte d'échéance)
+        # Priorité 2 : parmi les non-nuls, meilleure priorité de variable
+        # Priorité 3 : fallback tous candidats
+        matched = [c for c in candidates if c[7] == duree_heures]
+        if matched:
+            non_zero_m = [c for c in matched if -c[1] > 0]
+            pool = non_zero_m if non_zero_m else matched
+        else:
+            non_zero = [c for c in candidates if -c[1] > 0]
+            pool = non_zero if non_zero else candidates
+        pool.sort(key=lambda c: (c[0], c[1]))  # priorité asc, puis max_val desc
         best = pool[0]
         shortname_found, units_found = best[2], best[3]
         lats_found, lons_found, vals_found = best[4], best[5], best[6]
+        detected_step = best[7]
+
+        # Si la durée détectée diffère et est supportée, on l'utilise automatiquement
+        if detected_step and detected_step in DUREES_SUPPORTEES and detected_step != duree_heures:
+            import warnings
+            warnings.warn(
+                f"stepRange détecté = {detected_step}h, diffère de la durée demandée {duree_heures}h. "
+                f"Durée auto-ajustée à {detected_step}h."
+            )
+            duree_heures = detected_step
 
         # Conversion mètres → millimètres si l'unité est explicitement 'm'
         # GFS tp → kg m**-2 (= mm) ; ECMWF ERA5 tp → m
@@ -457,6 +487,18 @@ class ProcesseurGrib2:
         lons_found = np.where(lons_found > 180.0, lons_found - 360.0, lons_found)
 
         return lats_found, lons_found, vals_found
+
+    @staticmethod
+    def _parse_step_hours(step_raw: str) -> int:
+        """
+        Parse le stepRange GRIB en heures entières.
+        Exemples : '0-24' → 24, '0-6' → 6, '12' → 12, '0-12' → 12.
+        """
+        step_raw = str(step_raw).strip()
+        if '-' in step_raw:
+            parts = step_raw.split('-')
+            return int(parts[-1]) - int(parts[0])
+        return int(step_raw)
 
     # ------------------------------------------------------------------
     # Découpage sur la Côte d'Ivoire
