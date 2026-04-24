@@ -473,6 +473,17 @@ HTML_TEMPLATE = r"""
                     <label>Période de retour de référence (ans)</label>
                     <input type="number" id="periodeGrid" value="10" min="1" max="1000" step="1" placeholder="ex: 10"/>
                 </div>
+                <div class="form-group">
+                    <label>Coefficient de correction (biais modèle)</label>
+                    <input type="number" id="coeffCorrection" value="1.0" min="0.1" max="10" step="0.1" placeholder="ex: 2.0"/>
+                    <div style="font-size:0.72rem;color:#a0a8c0;margin-top:4px;">
+                        Multiplie les cumuls bruts avant conversion &mdash;
+                        <button type="button" onclick="document.getElementById('coeffCorrection').value='1.0'" style="background:none;border:none;color:#6cb4f5;cursor:pointer;font-size:0.72rem;padding:0;">×1.0 (aucun)</button>&nbsp;
+                        <button type="button" onclick="document.getElementById('coeffCorrection').value='1.5'" style="background:none;border:none;color:#6cb4f5;cursor:pointer;font-size:0.72rem;padding:0;">×1.5</button>&nbsp;
+                        <button type="button" onclick="document.getElementById('coeffCorrection').value='2.0'" style="background:none;border:none;color:#6cb4f5;cursor:pointer;font-size:0.72rem;padding:0;">×2.0 (ECMWF)</button>&nbsp;
+                        <button type="button" onclick="document.getElementById('coeffCorrection').value='2.5'" style="background:none;border:none;color:#6cb4f5;cursor:pointer;font-size:0.72rem;padding:0;">×2.5</button>
+                    </div>
+                </div>
             </div>
             <button class="btn-run" id="btnGrib" onclick="runGrib()" style="margin-top:16px;">
                 🌐 Calculer la grille
@@ -1078,9 +1089,11 @@ async function runGrib() {
 
     try {
         const fd = new FormData();
+        const coeff = parseFloat(document.getElementById('coeffCorrection').value) || 1.0;
         fd.append('file', fileInput.files[0]);
         fd.append('duree', duree);
         fd.append('periode_retour', periode);
+        fd.append('coeff_correction', coeff);
 
         const resp = await fetch('/api/grib', { method: 'POST', body: fd });
         const data = await resp.json();
@@ -1115,6 +1128,7 @@ function renderGribResults(r) {
         <div class="meta-row"><span>Cumul moyen</span><span>${stats.cumul_mean_mm} mm</span></div>
         <div class="meta-row"><span>Intensité max 1h</span><span style="color:${intensiteToColor(stats.intensite_max)}">${stats.intensite_max} mm/h</span></div>
         <div class="meta-row"><span>Durée cumul</span><span>${stats.duree_h} h</span></div>
+        ${stats.coeff_correction && stats.coeff_correction !== 1 ? `<div class="meta-row"><span>Coeff. correction</span><span style="color:#f5c518">&times;${stats.coeff_correction}</span></div>` : ''}
         ${r.worst ? `<div class="meta-row"><span>Pire point</span><span>${r.worst.lat}°N, ${r.worst.lon}°E</span></div>
         <div class="meta-row"><span>Alerte pire point</span><span style="color:${niveauColor(r.worst.niveau_alerte)}">${r.worst.niveau_alerte}</span></div>` : ''}
     `;
@@ -1298,11 +1312,14 @@ def grib_upload():
     try:
         duree = int(request.form.get('duree', 6))
         periode_retour = int(request.form.get('periode_retour', 10))
+        coeff_correction = float(request.form.get('coeff_correction', 1.0))
     except (ValueError, TypeError) as e:
         return jsonify({'error': f'Paramètres invalides : {e}'}), 400
 
     if duree not in [3, 6, 9, 12, 24]:
         return jsonify({'error': 'Durée doit être 3, 6, 9, 12 ou 24 heures'}), 422
+    if not (0.1 <= coeff_correction <= 10.0):
+        return jsonify({'error': 'Coefficient de correction doit être entre 0.1 et 10'}), 422
 
     # Sauvegarde temporaire sécurisée
     suffix = '.grib2'
@@ -1312,7 +1329,7 @@ def grib_upload():
 
     try:
         proc = ProcesseurGrib2(periode_retour=periode_retour)
-        result = proc.calculer_grille_intensite(tmp_path, duree)
+        result = proc.calculer_grille_intensite(tmp_path, duree, coeff_correction=coeff_correction)
         # Jointure spatiale avec les communes d'Abidjan
         if os.path.exists(SHAPEFILE_COMMUNES):
             try:

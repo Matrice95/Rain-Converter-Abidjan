@@ -522,12 +522,16 @@ class ProcesseurGrib2:
     # Calcul de l'intensité spatialisée
     # ------------------------------------------------------------------
 
-    def calculer_grille_intensite(self, filepath: str, duree_heures: int):
+    def calculer_grille_intensite(self, filepath: str, duree_heures: int, coeff_correction: float = 1.0):
         """
         Traitement complet : lecture → découpe CIV → conversion intensité.
+        coeff_correction : facteur multiplicatif appliqué aux cumuls bruts du modèle
+        (ex: 2.0 pour corriger la sous-estimation ECMWF sur Abidjan).
         Retourne une liste de points avec toutes les infos pour la heatmap.
         """
         lats_all, lons_all, vals_all = self.lire_grib2(filepath, duree_heures)
+        if coeff_correction != 1.0:
+            vals_all = vals_all * coeff_correction
         lats, lons, cumuls = self.decouper_civ(lats_all, lons_all, vals_all)
 
         points = []
@@ -567,6 +571,7 @@ class ProcesseurGrib2:
             'worst': worst,
             'worst_full': res_worst,
             'stats': {
+                'coeff_correction': round(coeff_correction, 2),
                 'n_points': len(points),
                 'cumul_max_mm': round(float(np.max(cumuls)), 2),
                 'cumul_mean_mm': round(float(np.mean(cumuls)), 2),
